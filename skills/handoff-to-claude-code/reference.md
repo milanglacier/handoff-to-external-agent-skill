@@ -4,18 +4,17 @@
 
 | Command | Purpose |
 | --- | --- |
-| `chat [options] <prompt\|->` | Ask a question. No Edit/Write tools. Output is meant to be relayed verbatim. |
-| `agent [options] <task\|->` | Do the work. All tools available. |
-| `status <job-id>` | Report a background job: status, exit code, output path. |
-| `tail <job-id> [-n N]` | Last N lines (default 50) of a background job's output. |
-| `wait <job-id> [--timeout S]` | Block until the job ends, print its output, exit with its code. Exits 2 on timeout. `S` must be a whole number of seconds. |
-| `kill <job-id>` | Stop a background job: `SIGTERM` to its process group, `SIGKILL` after 10s. Reaps `claude` and anything it spawned. |
-| `sessions` | Last 20 threads recorded for the current directory. |
-| `doctor` | Check the CLI, authentication, the interpreter, and the state directory. |
+| `chat [options] <prompt\|->` | Ask a question. Claude Code gets no Edit or Write tools. The output is meant to be relayed verbatim. |
+| `agent [options] <task\|->` | Have Claude Code do the work, with all tools available. |
+| `status <job-id>` | Report a background job's status, exit code, and output path. |
+| `tail <job-id> [-n N]` | Print the last N lines of a background job's output. N defaults to 50. |
+| `wait <job-id> [--timeout S]` | Wait until the job ends, print its output, and exit with its exit code. `S` is a whole number of seconds. On timeout, exit with 2. |
+| `kill <job-id>` | Stop a background job. Sends `SIGTERM` to its process group, then `SIGKILL` after 10 seconds. This stops `claude` and every process it started. |
+| `sessions` | List the last 20 threads recorded for the current directory. |
+| `doctor` | Check the `claude` CLI, authentication, the Python interpreter, and the state directory. |
 
-`status`, `tail`, `wait`, `kill`, `sessions` and `doctor` also accept `--dir <path>`. Jobs and
-threads are scoped to the directory they ran in, so a run started with `--dir` has to be queried
-with the same `--dir`:
+`status`, `tail`, `wait`, `kill`, `sessions`, and `doctor` also accept `--dir <path>`. Jobs and
+threads are stored per directory, so query a run started with `--dir` using the same `--dir`:
 
 ```bash
 handoff.py agent --dir ../service --background "Migrate the call sites"
@@ -23,203 +22,207 @@ handoff.py status   --dir ../service <job-id>
 handoff.py sessions --dir ../service
 ```
 
-`status`, `tail`, `wait` and `kill` fall back to searching every project for the job id, so they
-usually work without it. `sessions` and `doctor` have no such fallback - without `--dir` they
-report on the current directory only.
+If the job id is not found under the given directory, `status`, `tail`, `wait`, and `kill` search
+every directory's jobs, so they usually work without `--dir`. `sessions` and `doctor` do not
+search; without `--dir` they report on the current directory only.
 
-## Options for `chat` / `agent`
+## Options for `chat` and `agent`
 
 | Option | Effect |
 | --- | --- |
-| `--session <id>` | Resume a specific thread (`claude --resume`). |
-| `--continue` | Resume the most recent thread in this directory (`claude --continue`). Mutually exclusive with `--session`. |
-| `--model <name>` | `claude --model`. Omitted by default so the user's configured model wins. |
-| `--dir <path>` | Directory to run in. Defaults to the cwd. Threads are scoped to it. |
-| `--background` | Fork the run, print a job id, return immediately. |
-| `--yolo` | `--permission-mode bypassPermissions` instead of `auto`. |
-| `--no-auth-check` | Leave `ANTHROPIC_API_KEY` / `ANTHROPIC_AUTH_TOKEN` in place. |
-| `-- <args...>` | Passed straight to `claude`. Must come **before** the prompt: `agent -- --add-dir ../lib "task"`. |
+| `--session <id>` | Resume a specific thread, using `claude --resume`. |
+| `--continue` | Resume the most recent thread in this directory, using `claude --continue`. Cannot be combined with `--session`. |
+| `--model <name>` | Pass `--model` to `claude`. Without it, the user's configured model is used. |
+| `--dir <path>` | Run in this directory. Defaults to the current directory. Threads are stored per directory. |
+| `--background` | Start the run in the background, print a job id, and return immediately. |
+| `--yolo` | Use `--permission-mode bypassPermissions` instead of `auto`. |
+| `--no-auth-check` | Keep `ANTHROPIC_API_KEY` and `ANTHROPIC_AUTH_TOKEN` in the environment. |
+| `-- <args...>` | Pass the arguments directly to `claude`. They must come before the prompt: `agent -- --add-dir ../lib "task"`. |
 
-A prompt of `-` is read from stdin. A prompt that begins with `-` must be passed on stdin,
-since the parser would otherwise read it as an option.
+A prompt of `-` is read from stdin. A prompt that begins with `-` must be sent on stdin, because
+the argument parser would otherwise treat it as an option.
 
-## What gets sent to `claude`
+## Arguments passed to `claude`
 
-Both modes:
+Both modes pass:
 
-- `-p` - non-interactive.
-- `--permission-mode auto` (or `bypassPermissions` with `--yolo`). `auto` auto-approves tool
-  calls with background safety checks. This matters: in `-p` a permission prompt is a denial, and
-  `acceptEdits` *aborts the run* when Claude attempts a shell command with no allow rule.
-- `--output-format json`, always, so the session id and cost can be read back.
+- `-p`, for a non-interactive run.
+- `--permission-mode auto`, or `bypassPermissions` with `--yolo`. In `auto` mode, tool calls are
+  approved automatically after a background safety check. A non-interactive run cannot answer a
+  permission prompt, so any prompt counts as a denial. With `acceptEdits`, a shell command that
+  matches no allow rule aborts the run, which is why `auto` is used instead.
+- `--output-format json`, so the wrapper can read the session id, model, and cost.
 
-`chat` additionally passes `--tools "Read,Grep,Glob,Bash,WebSearch,WebFetch"`. Bash is included
-so Claude can investigate before answering; Edit and Write are withheld so a conversation does
-not *casually* edit files.
+`chat` also passes `--tools "Read,Grep,Glob,Bash,WebSearch,WebFetch"`. Bash lets Claude Code
+investigate before it answers. Edit and Write are left out so that a question does not lead to
+casual file edits.
 
-**This is not a sandbox.** Bash is in the list, `--permission-mode auto` auto-approves tool
-calls, and `printf 'x' > file` rewrites the tree perfectly well without Edit or Write. Withholding
-them removes the obvious path, not every path. Two further limits worth knowing: `--tools`
-restricts built-in tools only, so MCP tools are unaffected; and it cannot constrain what a shell
-command does once Bash is granted.
+`chat` is not a sandbox. Claude Code can change files through Bash, for example with
+`printf 'x' > file`, and `auto` mode approves the command. `--tools` also limits only the built-in
+tools, so MCP tools stay available. Treat `chat` as a run that should not need to change
+anything. If a prompt must not touch the files, use `--dir` to run it in a copy of the tree.
 
-So treat `chat` as "a run that should not need to change anything", not as a guarantee that it
-cannot. If a prompt genuinely must not touch the tree, run it somewhere the tree is not - a
-`--dir` pointing at a copy - rather than relying on the tool list.
-
-`--bare` is never passed: it skips OAuth and keychain reads, which breaks subscription auth.
+The wrapper never passes `--bare`. That flag skips OAuth and keychain reads, which breaks
+subscription authentication.
 
 ## The metadata footer
 
-Every `chat` / `agent` run ends with a footer meant for the calling agent, not the user:
+Every `chat` and `agent` run ends with a footer for the calling agent:
 
 ```
 --- handoff metadata ---
-session: 6b1c…   model: claude-opus-5[1m]   cost_usd: 0.12   duration_s: 41   dir: /path
+session: 6b1c…
+model: claude-opus-5[1m]
+cost_usd: 0.12
+duration_s: 41
+dir: /path
 ```
 
-**`model:` is the most expensive entry in `modelUsage`.** The result JSON has no top-level
-`model` field, so the wrapper infers which model did the work, and cost is what it sorts on.
+### How `model` is chosen
 
-This matters because `--permission-mode auto` runs a safety classifier on a small haiku model,
-so a second model shows up in `modelUsage` on every run whether or not you asked for it. Token
-counts cannot tell the two apart, because the working model's context is nearly all cache reads
-and those are counted separately from `inputTokens`. On a real one-line run:
+`claude`'s JSON result has no top-level model field. It lists each model it used in
+`modelUsage`, and the wrapper reports the one with the highest cost.
 
-| model | inputTokens + outputTokens | costUSD |
+The model with the most tokens is often not the one that did the work. In `auto` mode, the safety
+check runs on a small Haiku model, so a second model appears in `modelUsage` on every run. The
+working model's context is mostly cache reads, which are counted separately from `inputTokens`,
+so the safety model often has more tokens. For example, on a one-line run:
+
+| Model | inputTokens + outputTokens | costUSD |
 | --- | --- | --- |
-| `claude-haiku-4-5-20251001` (classifier) | 534 | 0.00059 |
+| `claude-haiku-4-5-20251001` (safety check) | 534 | 0.00059 |
 | `claude-opus-5[1m]` (did the work) | 6 | 0.03811 |
 
-Sorting on tokens picks the classifier; sorting on cost picks the model that did the work.
+Cost also picks the right model when Haiku is the working model.
 
-Two consequences worth knowing:
+On a subscription, `costUSD` is a list price, and nothing is charged. The wrapper uses it only to
+find the model that did the work. `cost_usd` in the footer is also an estimate, not a bill.
 
-- On a subscription run `costUSD` is a notional price - nothing is actually charged. It is used
-  here only as a proxy for *which model did the heavy lifting*, which it reports faithfully.
-  `cost_usd` in the footer is likewise indicative, not a bill.
-- When `modelUsage` is empty or absent, `model:` falls back to whatever `--model` was passed, or
-  the literal `(user default)`. It is never the string `null`.
-
-An earlier version of this wrapper picked the busiest model by token count after discarding any
-model whose name matched `haiku`. That misreported whenever haiku was itself the working model,
-since the filter then discarded the real answer along with the classifier. Cost has no such
-blind spot and needs no name matching.
+If `modelUsage` is empty or missing, `model:` shows the value of `--model`, or `(user default)`
+when no model was given.
 
 ## Authentication
 
-Claude Code's credential precedence puts `ANTHROPIC_API_KEY` above subscription OAuth, and in
-`-p` mode the key is used whenever it is present. A shell that exports an API key would therefore
-silently bill the API instead of the subscription.
+Claude Code prefers `ANTHROPIC_API_KEY` over subscription OAuth, and a non-interactive run uses
+the key whenever it is set. In a shell that exports an API key, a run would bill the API instead
+of the subscription.
 
-So, unless `--no-auth-check` is passed, the wrapper:
+Unless `--no-auth-check` is passed, the wrapper therefore:
 
-1. Looks for subscription evidence: `CLAUDE_CODE_OAUTH_TOKEN`, or
+1. Looks for subscription credentials: `CLAUDE_CODE_OAUTH_TOKEN`,
    `${CLAUDE_CONFIG_DIR:-~/.claude}/.credentials.json`, or the macOS keychain item
    `Claude Code-credentials`.
-2. If found, unsets `ANTHROPIC_API_KEY` and `ANTHROPIC_AUTH_TOKEN` for the child process and says
-   so on stderr.
-3. If not found, changes nothing and warns that the run will use whatever key is in the
-   environment.
+2. If it finds them, removes `ANTHROPIC_API_KEY` and `ANTHROPIC_AUTH_TOKEN` from the environment
+   of `claude` and notes this on stderr.
+3. If it does not find them, leaves the environment as is. When an API key is set, it warns on
+   stderr that the run will use that key.
 
-`CLAUDE_CODE_USE_BEDROCK` / `_VERTEX` / `_FOUNDRY` outrank everything else, so they are reported
-but never unset.
+`CLAUDE_CODE_USE_BEDROCK`, `CLAUDE_CODE_USE_VERTEX`, and `CLAUDE_CODE_USE_FOUNDRY` take precedence
+over all other credentials. The wrapper reports them on stderr and never removes them.
 
 ## Sessions
 
-`claude` scopes session lookup to the invocation directory and its git worktrees, so every turn
-of a thread must run from the same directory.
-
-The session id comes back in the result JSON, which the wrapper parses with the standard
-library.
+`claude` looks up sessions by the directory it runs in and that directory's git worktrees. Every
+turn of a thread must therefore run from the same directory. The wrapper reads the session id
+from `claude`'s JSON result.
 
 ## State
 
-Everything lives under `${XDG_STATE_HOME:-~/.local/state}/handoff-to-claude-code/<slug>/`, where
-`<slug>` is the working directory with non-alphanumerics replaced by `-`:
+The wrapper stores its state under
+`${XDG_STATE_HOME:-~/.local/state}/handoff-to-claude-code/<slug>/`. `<slug>` is the working
+directory with each non-alphanumeric character replaced by `-`. Nothing is written to the user's
+project.
 
 ```
-sessions.tsv          started_at, session_id, mode, first 80 chars of the prompt
+sessions.tsv          started_at, session_id, mode, first 80 characters of the prompt
 jobs/<job-id>/        cmd, job.json, pgid, prompt.txt, started_at, status,
                       exit_code, output.txt, stderr.txt
 ```
 
-Nothing is written into the user's project.
+A background job runs in its own process group, so the wrapper, `claude`, and every process
+`claude` starts can be signaled together. `pgid` stores that process group id. The job reads its
+options and prompt from `job.json`. `prompt.txt` holds a plain-text copy of the prompt.
 
-`pgid` is a process *group*, not a pid: the job is forked under job control so the whole
-tree - the wrapper, `claude`, and anything `claude` spawns - shares one group and can be
-signalled together. The background run reads its options and prompt from a `job.json` in the
-job directory, not from argv or stdin. `prompt.txt` keeps a plain-text copy of the prompt.
-
-A job's `status` is one of:
+A job's status is one of:
 
 | Status | Meaning |
 | --- | --- |
-| `running` | Still going. |
-| `done` | Finished, exit code 0. |
-| `failed` | Finished, non-zero exit code: an error, `is_error`, or `claude` ending on `SIGKILL` (exit code 137, which may be the OOM killer) or on a crash signal. |
-| `killed` | Stopped on purpose: by `handoff.py kill`, or by a `SIGTERM`, `SIGHUP` or `SIGINT` from outside that reached the wrapper or `claude` (shutdown, logout, a manual `kill`). The exit code is recorded as `128 + N`. |
-| `died` | The process group vanished without recording an exit code - the wrapper itself got `SIGKILL`, or OOM. |
+| `running` | The job is still running. |
+| `done` | The job finished with exit code 0. |
+| `failed` | The job finished with a non-zero exit code. Causes include an error, `is_error` in the result, a crash signal, and `SIGKILL` sent to `claude` (exit code 137, possibly from the OOM killer). |
+| `killed` | The job was stopped on purpose, by `handoff.py kill` or by a `SIGTERM`, `SIGHUP`, or `SIGINT` sent to the wrapper or `claude` from outside, such as at shutdown or logout. The exit code is recorded as `128 + N`. |
+| `died` | The process group disappeared without recording an exit code, because the wrapper received `SIGKILL` or was killed for running out of memory. |
 
-`killed` tells the caller that the work did not go wrong, so there is nothing to debug and no
-reason to retry blindly. `failed` is worth investigating.
+A `killed` job did not go wrong, so there is nothing to debug and no reason to retry it without
+a new request. A `failed` job is worth investigating.
 
 ### Stop signals
 
-When the wrapper receives `SIGTERM`, `SIGHUP` or `SIGINT`, it sends the same signal to `claude`,
-waits up to 3s for it to exit, then sends `SIGKILL`. It prints whatever `claude` wrote to stderr
-and `interrupted by SIG…; stopped claude (exit status N)`, records no session, and exits with
-`128 + N` for the signal it received. Repeated signals during the 3s are ignored; a closing
-terminal often delivers the same hangup twice. A signal the wrapper was started with ignored
-(as under `nohup`) stays ignored.
+When the wrapper receives `SIGTERM`, `SIGHUP`, or `SIGINT`, it:
 
-Only `claude`'s pid is signalled, not its process group. In the foreground that group belongs to
-whoever started the wrapper.
+1. Sends the same signal to `claude`.
+2. Waits up to 3 seconds for `claude` to exit, then sends `SIGKILL`.
+3. Prints what `claude` wrote to stderr, followed by
+   `interrupted by SIG…; stopped claude (exit status N)`.
+4. Exits with `128 + N`, where N is the signal it received. It records no session.
 
-This is why a harness's background-shell command must be the wrapper alone. A shell running a
-single command replaces itself with it, so the harness's stop signal reaches the wrapper. With
-`cd dir && ...`, a pipe or a second command, the shell stays in between. When it is signalled it
-exits without telling the wrapper, and `claude` keeps running unless the harness signals the
-whole process group.
+Repeated signals during the 3 seconds are ignored, because a closing terminal often sends the
+same hangup twice. A signal that was already ignored when the wrapper started, as under `nohup`,
+stays ignored.
 
-## Environment overrides
+The wrapper signals only `claude`'s process id, not its process group. In the foreground, that
+group belongs to whatever started the wrapper.
+
+For this reason, a harness's background-shell command must contain only the wrapper command. A
+shell that runs a single command replaces itself with that command, so the harness's stop signal
+reaches the wrapper. With `cd dir && ...`, a pipe, or a second command, the shell stays in
+between. When the shell is signaled, it exits without signaling the wrapper, and `claude` keeps
+running unless the harness signals the whole process group.
+
+## Environment variables
 
 | Variable | Purpose |
 | --- | --- |
-| `HANDOFF_CLAUDE_BIN` | Path to the `claude` binary. Default: `claude` on `PATH`. |
-| `XDG_STATE_HOME` | Where state is written. |
-| `CLAUDE_CONFIG_DIR` | Where subscription credentials are looked for. |
+| `HANDOFF_CLAUDE_BIN` | Path to the `claude` binary. Defaults to `claude` on `PATH`. |
+| `XDG_STATE_HOME` | Base directory for the wrapper's state. |
+| `CLAUDE_CONFIG_DIR` | Directory searched for subscription credentials. |
 
 ## Exit codes
 
 | Code | Meaning |
 | --- | --- |
 | 0 | Success. |
-| 1 | Wrapper error (bad arguments, unusable prompt) or `claude` reported `is_error`. Also `wait` on a job that died without recording an exit code. |
+| 1 | A wrapper error, such as bad arguments or an unusable prompt, or `claude` reported `is_error`. `wait` also exits with 1 for a job that died without recording an exit code. |
 | 2 | `wait` timed out while the job was still running. |
-| `128 + N` | The wrapper was interrupted by signal N and stopped `claude`: 143 `SIGTERM`, 129 `SIGHUP`, 130 `SIGINT`. Also `claude` itself ending on signal N; the stderr note tells the two apart. |
-| other | Propagated from `claude`. |
+| `128 + N` | The wrapper received signal N and stopped `claude`: 143 for `SIGTERM`, 129 for `SIGHUP`, 130 for `SIGINT`. `claude` ending on signal N gives the same code; the stderr note tells the two cases apart. |
+| other | The exit code of `claude`. |
 
 ## Troubleshooting
 
-**`ERROR: the Claude Code login has expired`** - a human must run `claude` interactively and
-`/login`. Nothing the agent does will fix it.
+**`ERROR: the Claude Code login has expired`**: a person must run `claude` interactively and
+then `/login`. The agent cannot fix this.
 
-**`ERROR: the subscription usage limit was hit`** - wait for the reset. Retrying immediately just
-burns time.
+**`ERROR: the subscription usage limit was hit`**: wait for the limit to reset. Retrying
+immediately does not help.
 
-**`no subscription credentials found`** - either the user is not logged in, or
-`CLAUDE_CONFIG_DIR` points somewhere unexpected. Run `doctor`.
+**`ERROR: billing is blocked on the account`**: the user must resolve the billing problem. Do not
+retry.
 
-**The run aborted partway with a permission complaint** - retry with `--yolo` after checking with
-the user.
+**`ERROR: authentication was rejected`**: run `doctor` and report the result to the user. Do not
+retry.
 
-**A background job stays `running` forever** - `claude` may be waiting on something. Inspect
-`stderr.txt` in the job directory (path from `status`), then `handoff.py kill <job-id>`, which
-signals the job's whole process group. A `kill` of the recorded pid by hand reaches only the
-wrapper, which passes it on to `claude`, but anything `claude` started is left to `claude`, and a
-`kill -9` of the pid would leave `claude` running and still consuming quota.
+**`no subscription credentials found`**: the user is not logged in, or `CLAUDE_CONFIG_DIR` points
+to an unexpected directory. Run `doctor`.
 
-**A job reports `died`** - its process group disappeared without recording an exit code. The
-wrapper got `SIGKILL`, or the OOM killer took it; an ordinary stop signal gives `killed` instead.
-`output.txt` holds whatever was produced before it went.
+**The run stopped partway with a permission error**: ask the user, then retry with `--yolo`.
+
+**A background job stays `running` indefinitely**: `claude` may be waiting for something. Read
+`stderr.txt` in the job directory, whose path `status` prints. Then run
+`handoff.py kill <job-id>`, which signals the job's whole process group. Do not kill the
+recorded process by hand. A plain `kill` reaches only the wrapper, which passes the signal to
+`claude` but leaves the processes `claude` started to `claude` itself. A `kill -9` stops only the
+wrapper and leaves `claude` running and using the subscription.
+
+**A job reports `died`**: its process group disappeared without recording an exit code, because
+the wrapper received `SIGKILL` or was killed for running out of memory. A normal stop signal
+gives `killed` instead. `output.txt` holds whatever the job produced before it stopped.
