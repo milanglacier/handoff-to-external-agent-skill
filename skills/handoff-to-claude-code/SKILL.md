@@ -84,7 +84,8 @@ the most recent thread in the current directory when you no longer have the id.
 An agentic task can run for many minutes and outlast your shell tool's timeout.
 
 - If your harness has its own background-shell facility, use that - it gives the user better
-  visibility. Just run the foreground command inside it.
+  visibility. Just run the foreground command inside it, as the whole command line, with
+  `--dir <path>` rather than `cd <path> &&`.
 - Otherwise add `--background`, which returns a job id immediately:
 
 ```bash

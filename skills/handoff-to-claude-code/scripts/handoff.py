@@ -34,6 +34,15 @@ METADATA_DELIMITER = "--- handoff metadata ---"
 CHAT_TOOLS = "Read,Grep,Glob,Bash,WebSearch,WebFetch"
 CLOUD_VARS = ("CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY")
 API_KEY_VARS = ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN")
+# Stop requests passed on to claude. Without a handler, SIGTERM and SIGHUP kill
+# the wrapper outright and leave claude running unseen. getattr because Windows
+# has no SIGHUP, and the module must still import there for main() to refuse.
+FORWARDED_SIGNALS = tuple(
+    getattr(signal, name) for name in ("SIGTERM", "SIGHUP", "SIGINT") if hasattr(signal, name)
+)
+# Must end before anything outside escalates to SIGKILL, so the wrapper can still
+# report: `kill` waits 10s, pi-background-tasks 5s.
+STOP_GRACE_SECONDS = 3
 
 USAGE = """\
 Usage:
@@ -253,6 +262,62 @@ def normalize_returncode(returncode):
     return 128 - returncode if returncode < 0 else returncode
 
 
+def run_claude(argv, cwd, env):
+    """Run claude, passing on any stop signal the wrapper receives.
+
+    Returns (returncode, stdout, stderr, signum), where signum is the first stop
+    signal received, or None. claude gets STOP_GRACE_SECONDS to exit after it,
+    then SIGKILL. Only claude's pid is signalled, never the group: in the
+    foreground the group belongs to the caller.
+    """
+    proc = None
+    stop = {}
+
+    def forward(signum, _frame):
+        # Later signals are duplicates (the kernel and a shell both deliver a
+        # hangup, for instance), not a request to skip the grace period.
+        if stop:
+            return
+        stop["signum"] = signum
+        stop["deadline"] = time.monotonic() + STOP_GRACE_SECONDS
+        if proc is not None:
+            proc.send_signal(signum)
+
+    previous = {}
+    try:
+        for signum in FORWARDED_SIGNALS:
+            # An ignored signal stays ignored, so `nohup` keeps covering claude.
+            # Caught handlers, unlike ignored ones, revert to default on exec.
+            if signal.getsignal(signum) is not signal.SIG_IGN:
+                previous[signum] = signal.signal(signum, forward)
+        try:
+            proc = subprocess.Popen(
+                argv, cwd=cwd, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE
+            )
+        except OSError as exc:
+            die("could not run %s: %s" % (CLAUDE_BIN, exc))
+        if stop:
+            proc.send_signal(stop["signum"])
+
+        # A blocking communicate() would resume after the handler and never
+        # notice the deadline. Retrying after TimeoutExpired loses no output.
+        killed = False
+        while True:
+            try:
+                out, err = proc.communicate(timeout=0.5)
+                break
+            except subprocess.TimeoutExpired:
+                pass
+            if stop and not killed and time.monotonic() >= stop["deadline"]:
+                proc.kill()
+                killed = True
+    finally:
+        for signum, handler in previous.items():
+            if handler is not None:
+                signal.signal(signum, handler)
+    return proc.returncode, out, err, stop.get("signum")
+
+
 def run_foreground(o):
     sdir = state_dir(o["workdir"])
     os.makedirs(sdir, exist_ok=True)
@@ -264,16 +329,21 @@ def run_foreground(o):
     argv = [CLAUDE_BIN] + build_claude_args(o) + ["--", o["prompt"]]
 
     start = time.time()
-    try:
-        proc = subprocess.run(
-            argv, cwd=o["workdir"], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE
-        )
-    except OSError as exc:
-        die("could not run %s: %s" % (CLAUDE_BIN, exc))
-    raw = proc.stdout.decode("utf-8", "replace")
-    err = proc.stderr.decode("utf-8", "replace")
+    returncode, raw, err, caught = run_claude(argv, o["workdir"], env)
+    raw = raw.decode("utf-8", "replace")
+    err = err.decode("utf-8", "replace")
     elapsed = int(time.time() - start)
-    returncode = normalize_returncode(proc.returncode)
+    returncode = normalize_returncode(returncode)
+
+    if caught is not None:
+        # claude prints its JSON only at the end, so there is usually nothing
+        # to parse and no session id to record. Report the stop instead.
+        sys.stderr.write(err)
+        note(
+            "interrupted by %s; stopped claude (exit status %d)"
+            % (signal.Signals(caught).name, returncode)
+        )
+        return 128 + caught
 
     if returncode != 0:
         hint = classify_failure(raw + err)
@@ -379,7 +449,11 @@ def cmd_job(job_dir):
     sys.stdout.flush()
     sys.stderr.flush()
     write_file(job_dir, "exit_code", "%d\n" % rc)
-    if os.path.exists(os.path.join(job_dir, "killed")):
+    # A stop signal means someone chose to end the job, whether it reached the
+    # wrapper (which then returns 128 + N) or claude alone. SIGKILL is left out:
+    # it may be the OOM killer, so it stays a failure worth looking into.
+    stopped = rc in {128 + signum for signum in FORWARDED_SIGNALS}
+    if stopped or os.path.exists(os.path.join(job_dir, "killed")):
         status = "killed"
     elif rc == 0:
         status = "done"
@@ -705,6 +779,10 @@ def cmd_run(mode, args):
 
 
 def main(argv):
+    # Job control and signal forwarding rely on POSIX process groups and signals.
+    if sys.platform == "win32":
+        die("Windows is not supported; run handoff.py under WSL instead")
+
     if not argv:
         usage()
         return 1

@@ -140,7 +140,7 @@ Everything lives under `${XDG_STATE_HOME:-~/.local/state}/handoff-to-claude-code
 
 ```
 sessions.tsv          started_at, session_id, mode, first 80 chars of the prompt
-jobs/<job-id>/        cmd, pgid, prompt.txt, started_at, status,
+jobs/<job-id>/        cmd, job.json, pgid, prompt.txt, started_at, status,
                       exit_code, output.txt, stderr.txt
 ```
 
@@ -148,8 +148,8 @@ Nothing is written into the user's project.
 
 `pgid` is a process *group*, not a pid: the job is forked under job control so the whole
 tree - the wrapper, `claude`, and anything `claude` spawns - shares one group and can be
-signalled together. `prompt.txt` holds the prompt, which is fed to the background run on
-stdin rather than passed as an argument.
+signalled together. The background run reads its options and prompt from a `job.json` in the
+job directory, not from argv or stdin. `prompt.txt` keeps a plain-text copy of the prompt.
 
 A job's `status` is one of:
 
@@ -157,9 +157,30 @@ A job's `status` is one of:
 | --- | --- |
 | `running` | Still going. |
 | `done` | Finished, exit code 0. |
-| `failed` | Finished, non-zero exit code. |
-| `killed` | Stopped by `handoff.py kill`. |
-| `died` | The process group vanished without recording an exit code - killed from outside, or OOM. |
+| `failed` | Finished, non-zero exit code: an error, `is_error`, or `claude` ending on `SIGKILL` (exit code 137, which may be the OOM killer) or on a crash signal. |
+| `killed` | Stopped on purpose: by `handoff.py kill`, or by a `SIGTERM`, `SIGHUP` or `SIGINT` from outside that reached the wrapper or `claude` (shutdown, logout, a manual `kill`). The exit code is recorded as `128 + N`. |
+| `died` | The process group vanished without recording an exit code - the wrapper itself got `SIGKILL`, or OOM. |
+
+`killed` tells the caller that the work did not go wrong, so there is nothing to debug and no
+reason to retry blindly. `failed` is worth investigating.
+
+### Stop signals
+
+When the wrapper receives `SIGTERM`, `SIGHUP` or `SIGINT`, it sends the same signal to `claude`,
+waits up to 3s for it to exit, then sends `SIGKILL`. It prints whatever `claude` wrote to stderr
+and `interrupted by SIG…; stopped claude (exit status N)`, records no session, and exits with
+`128 + N` for the signal it received. Repeated signals during the 3s are ignored; a closing
+terminal often delivers the same hangup twice. A signal the wrapper was started with ignored
+(as under `nohup`) stays ignored.
+
+Only `claude`'s pid is signalled, not its process group. In the foreground that group belongs to
+whoever started the wrapper.
+
+This is why a harness's background-shell command must be the wrapper alone. A shell running a
+single command replaces itself with it, so the harness's stop signal reaches the wrapper. With
+`cd dir && ...`, a pipe or a second command, the shell stays in between. When it is signalled it
+exits without telling the wrapper, and `claude` keeps running unless the harness signals the
+whole process group.
 
 ## Environment overrides
 
@@ -176,6 +197,7 @@ A job's `status` is one of:
 | 0 | Success. |
 | 1 | Wrapper error (bad arguments, unusable prompt) or `claude` reported `is_error`. Also `wait` on a job that died without recording an exit code. |
 | 2 | `wait` timed out while the job was still running. |
+| `128 + N` | The wrapper was interrupted by signal N and stopped `claude`: 143 `SIGTERM`, 129 `SIGHUP`, 130 `SIGINT`. Also `claude` itself ending on signal N; the stderr note tells the two apart. |
 | other | Propagated from `claude`. |
 
 ## Troubleshooting
@@ -194,9 +216,10 @@ the user.
 
 **A background job stays `running` forever** - `claude` may be waiting on something. Inspect
 `stderr.txt` in the job directory (path from `status`), then `handoff.py kill <job-id>`, which
-signals the job's whole process group. Killing the recorded pid by hand is not enough: it would
-leave `claude` running and still consuming quota.
+signals the job's whole process group. A `kill` of the recorded pid by hand reaches only the
+wrapper, which passes it on to `claude`, but anything `claude` started is left to `claude`, and a
+`kill -9` of the pid would leave `claude` running and still consuming quota.
 
-**A job reports `died`** - its process group disappeared without recording an exit code. It was
-killed from outside the wrapper, or the OOM killer took it. `output.txt` holds whatever was
-produced before it went.
+**A job reports `died`** - its process group disappeared without recording an exit code. The
+wrapper got `SIGKILL`, or the OOM killer took it; an ordinary stop signal gives `killed` instead.
+`output.txt` holds whatever was produced before it went.

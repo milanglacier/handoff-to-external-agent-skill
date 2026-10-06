@@ -3,6 +3,7 @@
 
 import json
 import os
+import signal
 import sys
 import time
 
@@ -30,11 +31,31 @@ def write_json(path, value):
             json.dump(value, handle)
 
 
+def log_and_exit(signum, _frame):
+    with open(os.environ["FAKE_CLAUDE_SIGNAL_LOG"], "a", encoding="utf-8") as handle:
+        handle.write(signal.Signals(signum).name + "\n")
+    os._exit(128 + signum)
+
+
 def main():
     args = sys.argv[1:]
     if args == ["--version"]:
         print("9.9.9 (Fake Claude)")
         return 0
+
+    if os.environ.get("FAKE_CLAUDE_SIGNAL_LOG"):
+        for signum in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
+            signal.signal(signum, log_and_exit)
+    if os.environ.get("FAKE_CLAUDE_IGNORE_STOP") == "1":
+        for signum in (signal.SIGTERM, signal.SIGHUP):
+            signal.signal(signum, signal.SIG_IGN)
+    # Written after the handlers, so a test that has read the pid can signal it
+    # at once. The rename keeps a reader from seeing a half-written file.
+    pid_file = os.environ.get("FAKE_CLAUDE_PID_FILE")
+    if pid_file:
+        with open(pid_file + ".tmp", "w", encoding="utf-8") as handle:
+            handle.write(str(os.getpid()))
+        os.replace(pid_file + ".tmp", pid_file)
 
     write_json(os.environ.get("FAKE_CLAUDE_ARGV_LOG"), args)
     write_json(

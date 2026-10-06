@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import signal
 import subprocess
 import sys
@@ -36,6 +37,9 @@ FAKE_VARS = (
     "FAKE_CLAUDE_MODEL_USAGE",
     "FAKE_CLAUDE_SLEEP",
     "FAKE_CLAUDE_SIGNAL",
+    "FAKE_CLAUDE_PID_FILE",
+    "FAKE_CLAUDE_SIGNAL_LOG",
+    "FAKE_CLAUDE_IGNORE_STOP",
 )
 
 
@@ -132,6 +136,70 @@ class HandoffTestCase(unittest.TestCase):
         pgid = int((self.job_dir(job_id) / "pgid").read_text(encoding="utf-8"))
         self.job_groups.add(pgid)
         return pgid
+
+    def start_like_a_harness(self, *args):
+        """Start the wrapper the way a background-shell tool does: bash -c.
+
+        bash replaces itself with a lone simple command, so the returned
+        process is the wrapper itself, still in this test's process group.
+        """
+        run_env = self.env.copy()
+        run_env["PWD"] = str(self.work)
+        command = shlex.join([sys.executable, str(HANDOFF), *args])
+        proc = subprocess.Popen(
+            ["bash", "-c", command],
+            cwd=self.work,
+            env=run_env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+        )
+        self.addCleanup(self.reap, proc)
+        return proc
+
+    @staticmethod
+    def reap(proc):
+        if proc.poll() is None:
+            proc.kill()
+        proc.communicate()
+
+    def fake_claude_pid(self, pid_file, timeout=10):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            try:
+                pid = int(pid_file.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                time.sleep(0.05)
+                continue
+            # Never leave a 300-second sleeper behind a failing test.
+            self.addCleanup(self.kill_quietly, pid)
+            return pid
+        self.fail("fake claude never wrote {}".format(pid_file))
+
+    @staticmethod
+    def kill_quietly(pid):
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+
+    @staticmethod
+    def pid_alive(pid):
+        try:
+            os.kill(pid, 0)
+            return True
+        except ProcessLookupError:
+            return False
+
+    def stoppable_fake_claude(self):
+        """A fake claude that sleeps until signalled; returns (pid file, log)."""
+        pid_file = self.root / "claude.pid"
+        signal_log = self.root / "signals.log"
+        self.env["FAKE_CLAUDE_SLEEP"] = "300"
+        self.env["FAKE_CLAUDE_PID_FILE"] = str(pid_file)
+        self.env["FAKE_CLAUDE_SIGNAL_LOG"] = str(signal_log)
+        return pid_file, signal_log
 
     @staticmethod
     def group_size(pgid):
@@ -522,6 +590,8 @@ print("hi")
         result = self.handoff("status", job_id)
         self.assert_success(result)
         self.assertIn("status: killed", result.stdout)
+        # The wrapper outlives the SIGTERM now, so it records claude's end.
+        self.assertIn("exit_code: {}".format(128 + signal.SIGTERM), result.stdout)
 
         self.assert_success(self.handoff("kill", job_id))
 
@@ -549,6 +619,7 @@ print("hi")
             "claude exited with status {}".format(128 + signal.SIGTERM),
             result.stderr,
         )
+        self.assertNotIn("interrupted by", result.stderr)
 
         result = self.handoff("agent", "--background", "terminate in background")
         self.assert_success(result)
@@ -558,13 +629,122 @@ print("hi")
         result = self.handoff("wait", job_id, "--timeout", "30")
         self.assertEqual(result.returncode, 128 + signal.SIGTERM)
 
+        # A stop signal is a deliberate stop, even when only claude got it.
         result = self.handoff("status", job_id)
         self.assert_success(result)
-        self.assertIn("status: failed", result.stdout)
+        self.assertIn("status: killed", result.stdout)
         self.assertIn(
             "exit_code: {}".format(128 + signal.SIGTERM),
             result.stdout,
         )
+
+        # SIGKILL may be the OOM killer, so it stays a failure.
+        self.env["FAKE_CLAUDE_SIGNAL"] = str(signal.SIGKILL)
+        result = self.handoff("agent", "--background", "killed in background")
+        self.assert_success(result)
+        job_id = self.field(result.stdout, "job")
+        self.remember_job_group(job_id)
+
+        result = self.handoff("wait", job_id, "--timeout", "30")
+        self.assertEqual(result.returncode, 128 + signal.SIGKILL)
+
+        result = self.handoff("status", job_id)
+        self.assert_success(result)
+        self.assertIn("status: failed", result.stdout)
+        self.assertIn(
+            "exit_code: {}".format(128 + signal.SIGKILL),
+            result.stdout,
+        )
+
+    def test_foreground_forwards_stop_signals_to_claude(self):
+        self.with_subscription()
+        pid_file, signal_log = self.stoppable_fake_claude()
+
+        for signum in (signal.SIGTERM, signal.SIGHUP):
+            with self.subTest(signal=signum.name):
+                pid_file.unlink(missing_ok=True)
+                signal_log.unlink(missing_ok=True)
+                wrapper = self.start_like_a_harness("chat", "hi")
+                claude_pid = self.fake_claude_pid(pid_file)
+
+                wrapper.send_signal(signum)
+                _stdout, stderr = wrapper.communicate(timeout=10)
+
+                self.assertEqual(wrapper.returncode, 128 + signum, stderr)
+                self.assertEqual(
+                    signal_log.read_text(encoding="utf-8").split(), [signum.name]
+                )
+                self.assertFalse(self.pid_alive(claude_pid))
+                self.assertIn("interrupted by " + signum.name, stderr)
+
+    def test_claude_is_killed_after_the_grace_period(self):
+        self.with_subscription()
+        pid_file, _signal_log = self.stoppable_fake_claude()
+        self.env["FAKE_CLAUDE_IGNORE_STOP"] = "1"
+
+        wrapper = self.start_like_a_harness("agent", "hi")
+        claude_pid = self.fake_claude_pid(pid_file)
+        stopped_at = time.monotonic()
+        wrapper.send_signal(signal.SIGTERM)
+        # A duplicate, as from a closing tmux window, must not cut the grace
+        # period short.
+        time.sleep(0.5)
+        wrapper.send_signal(signal.SIGHUP)
+
+        time.sleep(2.5 - (time.monotonic() - stopped_at))
+        self.assertTrue(self.pid_alive(claude_pid))
+        self.assertIsNone(wrapper.poll())
+
+        _stdout, stderr = wrapper.communicate(timeout=10)
+        self.assertLess(time.monotonic() - stopped_at, 5)
+        self.assertEqual(wrapper.returncode, 128 + signal.SIGTERM, stderr)
+        self.assertFalse(self.pid_alive(claude_pid))
+        self.assertIn("interrupted by SIGTERM", stderr)
+
+    def test_outside_stop_signal_marks_background_job_killed(self):
+        self.with_subscription()
+        pid_file, signal_log = self.stoppable_fake_claude()
+
+        result = self.handoff("agent", "--background", "a job that hangs")
+        self.assert_success(result)
+        job_id = self.field(result.stdout, "job")
+        pgid = self.remember_job_group(job_id)
+        self.fake_claude_pid(pid_file)
+
+        # No `handoff.py kill`, so no marker: what a shutdown or logout does.
+        os.killpg(pgid, signal.SIGTERM)
+
+        result = self.handoff("wait", job_id, "--timeout", "30")
+        self.assertEqual(result.returncode, 128 + signal.SIGTERM, result.stderr)
+        self.assertIn("interrupted by SIGTERM", result.stderr)
+
+        result = self.handoff("status", job_id)
+        self.assert_success(result)
+        self.assertIn("status: killed", result.stdout)
+        self.assertIn("exit_code: {}".format(128 + signal.SIGTERM), result.stdout)
+        stderr_file = self.job_dir(job_id) / "stderr.txt"
+        self.assertIn("interrupted by SIGTERM", stderr_file.read_text(encoding="utf-8"))
+        self.assertIn("SIGTERM", signal_log.read_text(encoding="utf-8"))
+
+    def test_refuses_to_run_on_windows(self):
+        script = (
+            "import runpy, sys\n"
+            "sys.platform = 'win32'\n"
+            "sys.argv = [sys.argv[1], 'doctor']\n"
+            "runpy.run_path(sys.argv[0], run_name='__main__')\n"
+        )
+        result = subprocess.run(
+            [sys.executable, "-c", script, str(HANDOFF)],
+            cwd=self.work,
+            env=self.env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+        )
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("Windows is not supported", result.stderr)
+        self.assertEqual(result.stdout, "")
 
     def test_non_retryable_and_unknown_errors(self):
         self.with_subscription()
