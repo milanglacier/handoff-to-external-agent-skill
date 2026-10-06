@@ -1,8 +1,9 @@
 # Progress: forward stop signals from the foreground wrapper to `claude`
 
-Status: implemented, not committed. The automated tests, the live checks and the
-manual checks in pi (with the pi-background-tasks fix) pass. See
-[Verification](#verification).
+Status: completed. The automated tests, the live checks and the manual checks in
+pi (with the pi-background-tasks fix) pass. The review finding about descendants
+retaining output pipes is deferred; see [review.md](review.md) for the decision
+and [Verification](#verification) for the checks.
 
 ## Implementation
 
@@ -194,4 +195,3 @@ it: the test starts the wrapper through `bash -c` and signals only that pid.
 
 - Add a test for divergence 2: start the wrapper under `nohup`, send SIGHUP, and
   check that fake-claude keeps running and is not signalled.
-- Move this plan to `completed/`; the pi checks are done.
