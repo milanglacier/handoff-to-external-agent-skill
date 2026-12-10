@@ -187,6 +187,10 @@ running unless the harness signals the whole process group.
 | `XDG_STATE_HOME` | Base directory for the wrapper's state. |
 | `CLAUDE_CONFIG_DIR` | Directory searched for subscription credentials. |
 
+## Sandboxed callers
+
+Harnesses that isolate shell commands inside a network or filesystem sandbox (such as Antigravity CLI's terminal sandbox or Codex's sandbox) block `claude` from reaching Anthropic's API, reading subscription credentials, and writing to `~/.local/state`. Run `handoff.py` outside the sandbox when invoking it from such a harness.
+
 ## Exit codes
 
 | Code | Meaning |

@@ -7,7 +7,9 @@ description: Hand a task or a question to Claude Code (the `claude` CLI) and rel
 
 This skill sends work to a local Claude Code session and returns its output.
 
-`SKILL_DIR` below is the directory that contains this SKILL.md. On a new machine, run this once to
+`SKILL_DIR` below is the directory that contains this SKILL.md. If your harness runs shell commands inside a network or filesystem sandbox, run `handoff.py` outside the sandbox so `claude` can reach the API, read credentials, and write state.
+
+On a new machine, run this once to
 confirm that Claude Code is installed and logged in:
 
 ```bash
