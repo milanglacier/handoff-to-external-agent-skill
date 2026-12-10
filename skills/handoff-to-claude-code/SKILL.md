@@ -1,6 +1,6 @@
 ---
 name: handoff-to-claude-code
-description: Hand a task or a question to Claude Code (the `claude` CLI) and relay what it produces. Use ONLY when the user explicitly asks for it. Do not use it on your own judgment that a task looks hard, and do not use it if you are Claude Code yourself.
+description: Hand a task or a question to Claude Code (the `claude` CLI) and relay what it produces. Use ONLY when the user explicitly asks for it. Do not use it on your own judgment that a task looks hard, and skip it when the current agent is already Claude Code.
 ---
 
 # Handoff to Claude Code

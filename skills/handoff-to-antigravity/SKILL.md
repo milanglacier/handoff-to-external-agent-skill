@@ -1,6 +1,6 @@
 ---
 name: handoff-to-antigravity
-description: Hand a task or a question to Google Antigravity CLI (the `agy` CLI) and relay what it produces. Use ONLY when the user explicitly asks for it. Do not use it on your own judgment that a task looks hard, and do not use it if you are Antigravity (`agy`) yourself.
+description: Hand a task or a question to Antigravity (the `agy` cli) and relay what it produces. Use ONLY when the user explicitly asks for it. Do not use it on your own judgment that a task looks hard, and skip it when the current agent is already Antigravity.
 ---
 
 # Handoff to Antigravity
