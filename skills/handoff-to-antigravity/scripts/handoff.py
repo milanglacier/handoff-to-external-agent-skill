@@ -124,13 +124,10 @@ def resolve_dir(path):
 
 
 def resolve_executable(binary):
-    """Anchor relative executable paths to the caller's cwd before --dir changes cwd."""
+    """Resolve relative executable paths against the caller's cwd before running in workdir."""
     if os.path.sep in binary:
         return resolve_dir(binary)
     return binary
-
-
-AGY_BIN = resolve_executable(os.environ.get("HANDOFF_AGY_BIN") or "agy")
 
 
 def project_slug(path):
@@ -192,16 +189,10 @@ def classify_failure(text):
     return ""
 
 
-def validate_passthru(mode, passthru):
-    """Reject passthrough flags that would override wrapper-owned options."""
-    for arg in passthru:
-        if arg == "--output-format" or arg.startswith("--output-format="):
-            die("--output-format is managed by handoff.py; do not pass it after --")
-        if mode == "chat" and (arg == "--settings" or arg.startswith("--settings=")):
-            die("--settings cannot be passed after -- in chat mode (chat uses --settings to deny write_file)")
-
-
 # --- agy invocation --------------------------------------------------------
+
+# Resolved after resolve_dir so relative overrides stay anchored to caller's cwd.
+AGY_BIN = resolve_executable(os.environ.get("HANDOFF_AGY_BIN") or "agy")
 
 
 def build_agy_args(o):
@@ -428,6 +419,8 @@ def run_background(o):
     # The whole job description travels in job.json, so nothing has to survive a
     # trip back through argv. start_new_session makes the child a session leader,
     # so its pid is its process group id and `kill` can reap agy and its children.
+    # Pass the already-resolved binary path so __job does not re-resolve a
+    # relative HANDOFF_AGY_BIN after cwd changes to o["workdir"].
     job_env = dict(os.environ)
     if os.path.sep in AGY_BIN:
         job_env["HANDOFF_AGY_BIN"] = AGY_BIN
@@ -759,6 +752,28 @@ def positive_int(value, what):
     if not value or not value.isdigit():
         die("%s, got: %s" % (what, value if value else "<empty>"))
     return int(value)
+
+
+def validate_passthru(mode, passthru):
+    """Reject passthrough flags that would override wrapper-owned options."""
+    blocked = [
+        (
+            "--output-format",
+            "--output-format is managed by handoff.py; do not pass it after --",
+        ),
+    ]
+    if mode == "chat":
+        blocked.append(
+            (
+                "--settings",
+                "--settings cannot be passed after -- in chat mode "
+                "(chat uses --settings to deny write_file)",
+            )
+        )
+    for arg in passthru:
+        for flag, msg in blocked:
+            if arg == flag or arg.startswith(flag + "="):
+                die(msg)
 
 
 def cmd_run(mode, args):

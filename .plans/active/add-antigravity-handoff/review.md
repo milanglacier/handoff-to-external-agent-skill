@@ -52,16 +52,16 @@ The reference says a dash-leading prompt can be passed directly, but `handoff.py
 
 All seven findings were confirmed against the code and documentation:
 
-- **Real daily-use / core-contract fixes (fix):**
-  - **Preserve structured errors when stderr contains a warning (`P2`):** Confirmed as the highest-impact daily-use issue; `handoff.py` passes `--mode auto` by default, so warning output on stderr suppressed the JSON `error` field on non-zero exits.
-  - **Fail preflight when `GEMINI_API_KEY` is missing (`P2`):** Confirmed; `check_agy_auth()` matched `GEMINI_API_KEY` and exited `0` before `classify_failure()`, masking the missing-key check in `FAILURE_HINTS` (which also lacked the `"GEMINI_API_KEY environment variable is not set"` wording).
-  - **Prevent passthrough from overriding wrapper-owned options (`P2`):** Confirmed; `--settings` in `chat` mode could silently override the `write_file(*)` denial, and `--output-format` could break JSON parsing. Decided to reject conflicting passthrough flags upfront in `validate_passthru()`.
-- **Low-cost practical polish (fix):**
-  - **Show how to pass a dash-leading prompt (`P3`):** Confirmed doc-vs-parser mismatch in `reference.md`.
-  - **Quote paths in `status_cmd` (`P3`):** Confirmed unquoted `SCRIPT_PATH` and `--dir` paths break when containing spaces.
-- **Niche / low-probability edge cases (also fixed due to trivial, zero-risk patch size):**
-  - **Resolve relative `HANDOFF_AGY_BIN` consistently (`P2`, assessed as niche):** Relative executable paths are rare outside test setups, but anchoring paths containing `os.path.sep` to `logical_cwd()` and passing the resolved path to background job workers is two lines and removes the inconsistency.
-  - **Tighten `429` rate-limit matching (`P3`, assessed as niche):** Matching bare `"429"` across raw text can false-positive on UUIDs or unrelated numbers; scoped to HTTP/status/error/rate-limit contexts via `RATE_LIMIT_429_RE`.
+- **High-impact daily-use / core-contract findings — fix:**
+  - **Preserve structured errors when stderr contains a warning (`P2`):** `handoff.py` passes `--mode auto` by default, so warning output on stderr suppressed the JSON `error` field on non-zero exits.
+  - **Fail preflight when `GEMINI_API_KEY` is missing (`P2`):** `check_agy_auth()` matched `GEMINI_API_KEY` and exited `0` before `classify_failure()`, masking the missing-key check in `FAILURE_HINTS`.
+  - **Prevent passthrough from overriding wrapper-owned options (`P2`):** Passing `--settings` in `chat` mode could silently override the `write_file(*)` denial, and `--output-format` could break JSON parsing. Decided to reject conflicting passthrough flags upfront rather than merge arbitrary settings files.
+- **Practical documentation and quoting fixes (`P3`) — fix:**
+  - **Show how to pass a dash-leading prompt (`P3`):** `reference.md` claimed direct dash-leading prompts worked without `--`, whereas `cmd_run()` rejects them before `--`.
+  - **Quote paths in `status_cmd` (`P3`):** Unquoted `SCRIPT_PATH` and `--dir` paths break when containing spaces.
+- **Niche / low-probability edge cases — also fix given small, local changes:**
+  - **Resolve relative `HANDOFF_AGY_BIN` consistently (`P2`, assessed as niche):** Relative executable paths are rare outside test setups, but anchoring paths containing `os.path.sep` removes the preflight/delegation mismatch.
+  - **Tighten `429` rate-limit matching (`P3`, assessed as niche):** Matching bare `"429"` across raw text can false-positive on UUIDs or unrelated numbers; scoping it to HTTP/status/error/rate-limit contexts eliminates false positives.
 
 ## Fixes applied
 

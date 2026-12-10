@@ -269,14 +269,27 @@ class AntigravityHandoffTestCase(unittest.TestCase):
         self.assert_success(result)
         self.assertEqual(self.argv()[-1], "-p=- bullet")
 
-        for bad_args in (
-            ("chat", "--", "--settings", '{"permissions":{"allow":["write_file(*)"]}}', "x"),
-            ("chat", "--", "--settings=/tmp/override.json", "x"),
-            ("chat", "--", "--output-format", "stream-json", "x"),
-            ("agent", "--", "--output-format=text", "x"),
+        for expected_msg, bad_args in (
+            (
+                "--settings cannot be passed",
+                ("chat", "--", "--settings", '{"permissions":{"allow":["write_file(*)"]}}', "x"),
+            ),
+            (
+                "--settings cannot be passed",
+                ("chat", "--", "--settings=/tmp/override.json", "x"),
+            ),
+            (
+                "--output-format is managed",
+                ("chat", "--", "--output-format", "stream-json", "x"),
+            ),
+            (
+                "--output-format is managed",
+                ("agent", "--", "--output-format=text", "x"),
+            ),
         ):
             result = self.handoff(*bad_args)
             self.assertNotEqual(result.returncode, 0)
+            self.assertIn(expected_msg, result.stderr)
 
         self.assert_success(
             self.handoff("agent", "--", "--settings", '{"effort":"high"}', "x")
@@ -416,7 +429,9 @@ print("hi")
             "doctor",
             env={
                 "FAKE_AGY_USAGE_EXIT": "1",
-                "FAKE_AGY_USAGE_STDERR": "the GEMINI_API_KEY environment variable is not set.",
+                "FAKE_AGY_USAGE_STDERR": (
+                    "the GEMINI_API_KEY environment variable is not set."
+                ),
             },
         )
         self.assertEqual(result.returncode, 1)
@@ -510,8 +525,12 @@ print("hi")
         spaced_dir.mkdir()
 
         rel_env = {"HANDOFF_AGY_BIN": "./tools/agy"}
-        self.assert_success(self.handoff("doctor", "--dir", str(spaced_dir), env=rel_env))
-        self.assert_success(self.handoff("chat", "--dir", str(spaced_dir), "hi", env=rel_env))
+        self.assert_success(
+            self.handoff("doctor", "--dir", str(spaced_dir), env=rel_env)
+        )
+        self.assert_success(
+            self.handoff("chat", "--dir", str(spaced_dir), "hi", env=rel_env)
+        )
 
         bg = self.handoff(
             "agent",
@@ -539,7 +558,9 @@ print("hi")
         self.assertEqual(status_res.returncode, 0, status_res.stderr)
         self.assertIn("job: " + job_id, status_res.stdout)
 
-        self.assert_success(self.handoff("wait", job_id, "--dir", str(spaced_dir), "--timeout", "30"))
+        self.assert_success(
+            self.handoff("wait", job_id, "--dir", str(spaced_dir), "--timeout", "30")
+        )
 
     def test_relative_directory_preserves_logical_symlink_path(self):
         real = self.root / "real" / "work"
@@ -843,8 +864,12 @@ print("hi")
         self.assertIn("agy exited with status 1", result.stderr)
         self.assertIn("something nobody has seen before", result.stderr)
 
-        self.env["FAKE_AGY_STDERR"] = "warning: --mode auto is not available for this account"
-        self.env["FAKE_AGY_ERROR"] = "conversation 11111111-4290-3333-4444-555555555555 not found"
+        self.env["FAKE_AGY_STDERR"] = (
+            "warning: --mode auto is not available for this account"
+        )
+        self.env["FAKE_AGY_ERROR"] = (
+            "conversation 11111111-4290-3333-4444-555555555555 not found"
+        )
         result = self.handoff("chat", "hi")
         self.assertEqual(result.returncode, 1)
         self.assertIn("warning: --mode auto is not available", result.stderr)
