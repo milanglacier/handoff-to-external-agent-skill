@@ -38,9 +38,10 @@ search; without `--dir` they report on the current directory only.
 | `--yolo` | Pass `--dangerously-skip-permissions` instead of `--mode auto`. |
 | `-- <args...>` | Pass the arguments directly to `agy`. They must come before the prompt: `agent -- --effort high --add-dir ../lib "task"`. |
 
-A prompt of `-` is read from stdin. A prompt that begins with `-` can be passed on stdin or
-directly; the wrapper passes it to `agy` using `-p=<prompt>` so leading dashes are never parsed as
-CLI flags.
+A prompt of `-` is read from stdin. A prompt that begins with `-` can be passed on stdin, or
+directly after `--` (for example, `handoff.py chat -- "- bullet"`), because `handoff.py` rejects
+leading-dash arguments before `--` as unknown options. Internally, the wrapper passes the prompt
+to `agy` using `-p=<prompt>` so `agy` never parses a leading dash as a CLI flag.
 
 ## Arguments passed to `agy`
 

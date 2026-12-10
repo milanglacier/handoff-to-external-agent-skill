@@ -9,6 +9,7 @@
 import json
 import os
 import re
+import shlex
 import signal
 import subprocess
 import sys
@@ -25,7 +26,6 @@ for _stream in (sys.stdin, sys.stdout, sys.stderr):
         pass
 
 SCRIPT_PATH = os.path.abspath(__file__)
-AGY_BIN = os.environ.get("HANDOFF_AGY_BIN") or "agy"
 STATE_ROOT = os.path.join(
     os.environ.get("XDG_STATE_HOME") or os.path.join(os.path.expanduser("~"), ".local", "state"),
     "handoff-to-antigravity",
@@ -123,6 +123,16 @@ def resolve_dir(path):
     return os.path.normpath(os.path.join(logical_cwd(), path))
 
 
+def resolve_executable(binary):
+    """Anchor relative executable paths to the caller's cwd before --dir changes cwd."""
+    if os.path.sep in binary:
+        return resolve_dir(binary)
+    return binary
+
+
+AGY_BIN = resolve_executable(os.environ.get("HANDOFF_AGY_BIN") or "agy")
+
+
 def project_slug(path):
     return re.sub(r"[^A-Za-z0-9]", "-", path).lstrip("-")
 
@@ -132,6 +142,12 @@ def state_dir(path):
 
 
 # --- error classification --------------------------------------------------
+
+RATE_LIMIT_429_RE = re.compile(
+    r"(?:http(?:/\d(?:\.\d)?)?|status(?:_?code)?|error|api)[^\n]{0,20}\b429\b"
+    r"|\b429\b[^\n]{0,20}(?:too\s+many\s+requests|rate[\s_-]*limit|quota|resource[\s_-]*exhausted)",
+    re.IGNORECASE,
+)
 
 FAILURE_HINTS = (
     (
@@ -143,7 +159,11 @@ FAILURE_HINTS = (
         "the OS keyring is locked and `agy` cannot read credentials. Unlock the keyring and try again.",
     ),
     (
-        ("GEMINI_API_KEY is not set", "GEMINI_API_KEY not set"),
+        (
+            "GEMINI_API_KEY is not set",
+            "GEMINI_API_KEY not set",
+            "GEMINI_API_KEY environment variable is not set",
+        ),
         "`modelProvider` is set to `gemini` but GEMINI_API_KEY is missing. Fix the environment or settings. Do not retry.",
     ),
     (
@@ -151,7 +171,7 @@ FAILURE_HINTS = (
         "the requested model or effort is not recognized. Run `agy models` to list valid slugs. Do not retry.",
     ),
     (
-        ("usage limit", "Usage limit", "quota", "rate limit", "Rate limit", "rate_limit", "429"),
+        ("usage limit", "Usage limit", "quota", "rate limit", "Rate limit", "rate_limit", RATE_LIMIT_429_RE),
         "the Antigravity usage limit or rate limit was hit. Retrying now will not help; wait for the reset.",
     ),
     (
@@ -164,9 +184,21 @@ FAILURE_HINTS = (
 def classify_failure(text):
     """Return a hint for a recognised failure, or '' when unrecognised."""
     for needles, hint in FAILURE_HINTS:
-        if any(needle in text for needle in needles):
+        if any(
+            needle.search(text) if isinstance(needle, re.Pattern) else needle in text
+            for needle in needles
+        ):
             return hint
     return ""
+
+
+def validate_passthru(mode, passthru):
+    """Reject passthrough flags that would override wrapper-owned options."""
+    for arg in passthru:
+        if arg == "--output-format" or arg.startswith("--output-format="):
+            die("--output-format is managed by handoff.py; do not pass it after --")
+        if mode == "chat" and (arg == "--settings" or arg.startswith("--settings=")):
+            die("--settings cannot be passed after -- in chat mode (chat uses --settings to deny write_file)")
 
 
 # --- agy invocation --------------------------------------------------------
@@ -326,8 +358,8 @@ def run_foreground(o):
         if hint:
             note("ERROR: " + hint)
         if err:
-            sys.stderr.write(err)
-        elif err_detail:
+            sys.stderr.write(err if err.endswith("\n") else err + "\n")
+        if err_detail and err_detail.strip() not in err:
             sys.stderr.write(err_detail.rstrip("\n") + "\n")
         note("agy exited with status %d" % returncode)
         return returncode
@@ -396,9 +428,13 @@ def run_background(o):
     # The whole job description travels in job.json, so nothing has to survive a
     # trip back through argv. start_new_session makes the child a session leader,
     # so its pid is its process group id and `kill` can reap agy and its children.
+    job_env = dict(os.environ)
+    if os.path.sep in AGY_BIN:
+        job_env["HANDOFF_AGY_BIN"] = AGY_BIN
     proc = subprocess.Popen(
         [sys.executable, SCRIPT_PATH, "__job", job_dir],
         cwd=o["workdir"],
+        env=job_env,
         start_new_session=True,
         stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL,
@@ -407,11 +443,14 @@ def run_background(o):
     write_file(job_dir, "pgid", "%d\n" % proc.pid)
 
     # Carry --dir into the hint, or it will not find the job it just started.
-    dir_hint = "" if o["workdir"] == logical_cwd() else " --dir %s" % o["workdir"]
+    status_args = ["python3", SCRIPT_PATH, "status"]
+    if o["workdir"] != logical_cwd():
+        status_args += ["--dir", o["workdir"]]
+    status_args.append(job_id)
     sys.stdout.write("job: %s\n" % job_id)
     # Spelled the way the docs say to invoke it, so the hint is copy-pasteable
     # even where the exec bit did not survive installation.
-    sys.stdout.write("status_cmd: python3 %s status%s %s\n" % (SCRIPT_PATH, dir_hint, job_id))
+    sys.stdout.write("status_cmd: %s\n" % shlex.join(status_args))
     sys.stdout.write("output_file: %s\n" % os.path.join(job_dir, "output.txt"))
     return 0
 
@@ -664,14 +703,17 @@ def check_agy_auth(binary):
                     sys.stdout.write("quota: %s - %s: %d%% remaining\n" % (gname, bname, round(frac * 100)))
         return 0
 
-    if "Gemini API key" in combined or "GEMINI_API_KEY" in combined:
-        sys.stdout.write("auth: Gemini API key mode active (quota check unavailable via agy usage)\n")
-        return 0
-
     hint = classify_failure(combined)
     if hint:
         sys.stdout.write("auth: %s\n" % hint)
         return 1
+
+    lowered = combined.lower()
+    if ("gemini api key" in lowered or "gemini_api_key" in lowered) and (
+        "not available" in lowered or "unavailable" in lowered
+    ):
+        sys.stdout.write("auth: Gemini API key mode active (quota check unavailable via agy usage)\n")
+        return 0
 
     first_line = next((line.strip() for line in combined.splitlines() if line.strip()), "")
     sys.stdout.write("auth: usage check failed (exit %d)%s\n" % (proc.returncode, ": " + first_line if first_line else ""))
@@ -793,6 +835,7 @@ def cmd_run(mode, args):
 
     if o["session"] and o["continue"]:
         die("--session and --continue are mutually exclusive")
+    validate_passthru(mode, o["passthru"])
 
     if background:
         return run_background(o)

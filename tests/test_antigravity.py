@@ -265,6 +265,24 @@ class AntigravityHandoffTestCase(unittest.TestCase):
         self.assert_success(result)
         self.assertEqual(self.argv()[-1], "-p=- a bullet of a task")
 
+        result = self.handoff("chat", "--", "- bullet")
+        self.assert_success(result)
+        self.assertEqual(self.argv()[-1], "-p=- bullet")
+
+        for bad_args in (
+            ("chat", "--", "--settings", '{"permissions":{"allow":["write_file(*)"]}}', "x"),
+            ("chat", "--", "--settings=/tmp/override.json", "x"),
+            ("chat", "--", "--output-format", "stream-json", "x"),
+            ("agent", "--", "--output-format=text", "x"),
+        ):
+            result = self.handoff(*bad_args)
+            self.assertNotEqual(result.returncode, 0)
+
+        self.assert_success(
+            self.handoff("agent", "--", "--settings", '{"effort":"high"}', "x")
+        )
+        self.assert_argv_pair("--settings", '{"effort":"high"}')
+
         result = self.handoff("chat", "--session", "abc", "--continue", "x")
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("mutually exclusive", result.stderr)
@@ -398,6 +416,17 @@ print("hi")
             "doctor",
             env={
                 "FAKE_AGY_USAGE_EXIT": "1",
+                "FAKE_AGY_USAGE_STDERR": "the GEMINI_API_KEY environment variable is not set.",
+            },
+        )
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("GEMINI_API_KEY is missing", result.stdout)
+        self.assertNotIn("Gemini API key mode active", result.stdout)
+
+        result = self.handoff(
+            "doctor",
+            env={
+                "FAKE_AGY_USAGE_EXIT": "1",
                 "FAKE_AGY_USAGE_STDERR": "authentication required",
             },
         )
@@ -470,6 +499,47 @@ print("hi")
         result = self.handoff("tail", "--dir", str(other), job_id, "-n", "xyz")
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("whole number of lines", result.stderr)
+
+    def test_relative_agy_bin_and_quoted_status_cmd(self):
+        tools_dir = self.work / "tools"
+        tools_dir.mkdir()
+        rel_bin = tools_dir / "agy"
+        rel_bin.symlink_to(FAKE_AGY)
+
+        spaced_dir = self.root / "My Project"
+        spaced_dir.mkdir()
+
+        rel_env = {"HANDOFF_AGY_BIN": "./tools/agy"}
+        self.assert_success(self.handoff("doctor", "--dir", str(spaced_dir), env=rel_env))
+        self.assert_success(self.handoff("chat", "--dir", str(spaced_dir), "hi", env=rel_env))
+
+        bg = self.handoff(
+            "agent",
+            "--dir",
+            str(spaced_dir),
+            "--background",
+            "bg with space",
+            env=rel_env,
+        )
+        self.assert_success(bg)
+        job_id = self.field(bg.stdout, "job")
+        self.remember_job_group(job_id)
+
+        status_cmd = self.field(bg.stdout, "status_cmd")
+        self.assertIn(shlex.quote(str(spaced_dir)), status_cmd)
+        status_res = subprocess.run(
+            ["bash", "-c", status_cmd],
+            cwd=self.work,
+            env=self.env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+        )
+        self.assertEqual(status_res.returncode, 0, status_res.stderr)
+        self.assertIn("job: " + job_id, status_res.stdout)
+
+        self.assert_success(self.handoff("wait", job_id, "--dir", str(spaced_dir), "--timeout", "30"))
 
     def test_relative_directory_preserves_logical_symlink_path(self):
         real = self.root / "real" / "work"
@@ -772,6 +842,20 @@ print("hi")
         self.assertEqual(result.returncode, 1)
         self.assertIn("agy exited with status 1", result.stderr)
         self.assertIn("something nobody has seen before", result.stderr)
+
+        self.env["FAKE_AGY_STDERR"] = "warning: --mode auto is not available for this account"
+        self.env["FAKE_AGY_ERROR"] = "conversation 11111111-4290-3333-4444-555555555555 not found"
+        result = self.handoff("chat", "hi")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("warning: --mode auto is not available", result.stderr)
+        self.assertIn("11111111-4290-3333-4444-555555555555 not found", result.stderr)
+        self.assertNotIn("rate limit was hit", result.stderr)
+
+        self.env["FAKE_AGY_STDERR"] = "API error (429): Too Many Requests"
+        self.env.pop("FAKE_AGY_ERROR")
+        result = self.handoff("chat", "hi")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("rate limit was hit", result.stderr)
 
         self.env.pop("FAKE_AGY_EXIT")
         self.env.pop("FAKE_AGY_STDERR")
